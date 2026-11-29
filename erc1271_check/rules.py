@@ -1,0 +1,130 @@
+import re
+from typing import List, NamedTuple, Optional
+
+
+class Finding(NamedTuple):
+    path: str
+    line: int
+    rule: str
+    detail: str
+
+
+def whole(name: str) -> str:
+    return r'(?<![A-Za-z0-9_$])' + re.escape(name) + r'(?![A-Za-z0-9_$])'
+
+
+def closing(text: str, start: int, left: str, right: str) -> Optional[int]:
+    depth = 0
+    for i in range(start, len(text)):
+        if text[i] == left:
+            depth += 1
+        elif text[i] == right:
+            depth -= 1
+            if depth == 0:
+                return i
+    return None
+
+
+def modifier_reads_hash(header: str, name: str) -> bool:
+    """Check modifier arguments, excluding returns and override declarations."""
+    pattern = re.compile(r'(?<![A-Za-z0-9_$])([A-Za-z_$][A-Za-z0-9_$]*)[ \t\r\n]*\(')
+    offset = 0
+    while True:
+        match = pattern.search(header, offset)
+        if not match:
+            return False
+        end = closing(header, match.end() - 1, '(', ')')
+        if end is None:
+            return False
+        if match.group(1) not in ('returns', 'override'):
+            args = header[match.end():end]
+            for reference in re.finditer(whole(name), args):
+                before = reference.start() - 1
+                while before >= 0 and args[before] in ' \t\r\n':
+                    before -= 1
+                after = reference.end()
+                while after < len(args) and args[after] in ' \t\r\n':
+                    after += 1
+                named_label = (before >= 0 and args[before] in '{,' and
+                               after < len(args) and args[after] == ':')
+                if (before < 0 or args[before] != '.') and not named_label:
+                    return True
+        offset = end + 1
+
+
+def check_solidity(path: str, stripped: str) -> List[Finding]:
+    findings: List[Finding] = []
+    pattern = whole('function') + r'[ \t\r\n]*([A-Za-z_$][A-Za-z0-9_$]*)[ \t\r\n]*\('
+    for match in re.finditer(pattern, stripped):
+        end = closing(stripped, match.end() - 1, '(', ')')
+        if end is None:
+            continue
+        depth = 0
+        start = None
+        for i in range(end + 1, len(stripped)):
+            c = stripped[i]
+            if c == '(':
+                depth += 1
+            elif c == ')':
+                depth -= 1
+            elif depth == 0 and c == ';':
+                break
+            elif depth == 0 and c == '{':
+                start = i
+                break
+        if start is None:
+            continue
+        stop = closing(stripped, start, '{', '}')
+        if stop is None:
+            continue
+        body = stripped[start:stop + 1]
+        line = 1 + stripped.count('\n', 0, match.start())
+        if match.group(1) == 'isValidSignature':
+            words = stripped[match.end():end].split(',')[0].split()
+            if words and words[0] == 'bytes32' and len(words) <= 2:
+                if len(words) == 1:
+                    findings.append(Finding(path, line, 'hash-ignored-solidity', 'isValidSignature leaves its bytes32 hash parameter unnamed'))
+                elif not re.search(whole(words[1]), body) and not modifier_reads_hash(stripped[end + 1:start], words[1]):
+                    findings.append(Finding(path, line, 'hash-ignored-solidity', 'isValidSignature never reads its bytes32 hash parameter in the function body or modifier arguments'))
+        static = re.search(whole('staticcall') + r'[ \t\r\n]*\(', body)
+        magic = re.search(r'(?<![0-9A-Za-z_])0x1626ba7e(?![0-9A-Za-z_])', body, re.I)
+        selector = re.search(r'IERC1271[ \t\r\n]*\.[ \t\r\n]*isValidSignature[ \t\r\n]*\.[ \t\r\n]*selector', body)
+        form = re.search(r'\([ \t\r\n]*,[^;=()]*\)[ \t\r\n]*=[^;]*?' + whole('staticcall') + r'[ \t\r\n]*\(', body)
+        if not form:
+            form = re.search(whole('pop') + r'[ \t\r\n]*\([ \t\r\n]*staticcall[ \t\r\n]*\(', body)
+        if static and (magic or selector) and form:
+            findings.append(Finding(path, 1 + stripped.count('\n', 0, start + form.start()), 'success-ignored', 'staticcall success flag is dropped while the return value is compared with the ERC-1271 magic value'))
+    return findings
+
+
+def check_vyper(path: str, stripped: str) -> List[Finding]:
+    findings: List[Finding] = []
+    for match in re.finditer(r'^([ \t]*)def[ \t]+isValidSignature[ \t]*\(', stripped, re.M):
+        end = closing(stripped, match.end() - 1, '(', ')')
+        if end is None:
+            continue
+        param = re.fullmatch(r'[ \t\r\n]*([A-Za-z_][A-Za-z0-9_]*)[ \t\r\n]*:[ \t\r\n]*bytes32(?![A-Za-z0-9_])[ \t\r\n]*', stripped[match.end():end].split(',')[0])
+        if not param:
+            continue
+        colon = stripped.find(':', end + 1)
+        if colon < 0:
+            continue
+        lines = stripped[colon + 1:].split('\n')
+        body = lines[0]
+        for line in lines[1:]:
+            if line.strip() and len(line) - len(line.lstrip(' \t')) <= len(match.group(1)):
+                break
+            body += '\n' + line
+        if not re.search(whole(param.group(1)), body):
+            findings.append(Finding(path, 1 + stripped.count('\n', 0, match.start()), 'hash-ignored-vyper', 'isValidSignature never reads its bytes32 hash parameter (comments and docstrings do not count)'))
+    return findings
+
+
+def classify_file(path: str, text: str) -> List[Finding]:
+    from .strip import strip_code
+    lower = path.lower()
+    if lower.endswith('.sol'):
+        return check_solidity(path, strip_code(text, 'sol'))
+    if lower.endswith('.vy'):
+        return check_vyper(path, strip_code(text, 'vy'))
+    return []
