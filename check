@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+set -e
+cd "$(dirname "$0")"
+python3 -B -m unittest discover -s tests -t . -v
+python3 -B -m erc1271_check samples/pass
+set +e
+python3 -B -m erc1271_check samples/fail-hash
+rc=$?
+set -e
+if [ "$rc" -ne 1 ]; then
+    exit 1
+fi
